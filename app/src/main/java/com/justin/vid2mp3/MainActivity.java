@@ -1,6 +1,7 @@
 package com.justin.vid2mp3;
 
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
@@ -8,9 +9,7 @@ import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.media.MediaCodec;
 import android.media.MediaExtractor;
-import android.media.MediaFormat;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
@@ -18,6 +17,7 @@ import android.os.Bundle;
 import android.os.Parcelable;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -31,46 +31,57 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.FloatBuffer;
-import java.nio.ShortBuffer;
-import java.io.BufferedInputStream;
-import java.io.FileInputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
 
 public class MainActivity extends Activity {
 
-    private static final int REQ_PICK = 1;
-    private static final String FOLDER = "Music/Video to MP3";
+    private static final int REQ_MP3_GALLERY = 1, REQ_MP3_FILES = 2, REQ_MP4 = 3;
+    private static final String AUDIO_FOLDER = "Music/Video to MP3";
+    private static final String VIDEO_FOLDER = "Movies/Video to MP3";
+    private static final int MAX_PICK = 50;
 
     // colours
     private static final int BG = 0xFFF5F2FA, CARD = 0xFFFFFFFF, ACCENT = 0xFF6750A4, ACCENT_LIGHT = 0xFFEADDFF,
             TEXT = 0xFF1C1B1F, TEXT2 = 0xFF625B71, OK = 0xFF2E7D32, ERR = 0xFFB3261E;
 
     // UI
-    private Button pickBtn, exportBtn;
-    private TextView status, sourceName, extractResult, enhanceResult, enhanceHint;
+    private LinearLayout progressCard, resultsCard, resultsBox, enhanceBody;
+    private TextView progressTitle, progressFile, status, enhanceHint;
     private ProgressBar progress;
-    private LinearLayout extractRow, enhanceRow, enhanceBody, enhanceCard;
-    private Button playOrig, shareOrig, playEnh, shareEnh;
+    private Button galleryBtn, filesBtn, mp4Btn, reexportBtn, stopBtn;
     private Switch moduleSwitch, swNoise, swClarity, swReverb, swNormalize;
     private SeekBar sbNoise, sbReverb;
-    private Button[] bitrateBtns = new Button[3];
+    private final Button[] bitrateBtns = new Button[3];
     private static final int[] BITRATES = {128, 192, 320};
     private int bitrate = 192;
 
-    // state
-    private volatile boolean busy;
+    // batch state (touched on the main thread only, except the volatile flags)
+    private static class Job {
+        final Uri uri; final boolean toMp4; final String name;
+        Job(Uri u, boolean m, String n) { uri = u; toMp4 = m; name = n; }
+    }
+    private final List<Job> jobs = new ArrayList<>();
+    private int jobIndex;
+    private volatile boolean busy, cancelRequested;
+    private Converter converter;
+    private AudioFx.Settings batchFx;   // null = no enhanced copies
+    private int batchBitrate;
+    private int okCount, failCount;
+
+    // last extracted audio, kept for "re-export enhanced"
     private File pcmFile;
-    private int pcmRate, pcmChannels;
-    private String baseName;
-    private Uri origUri, enhUri;
+    private volatile int pcmRate, pcmChannels;
+    private volatile String lastName;
+
     private MediaPlayer player;
     private Button playingBtn;
     private SharedPreferences prefs;
@@ -88,17 +99,33 @@ public class MainActivity extends Activity {
         loadFxPrefs();
         pcmFile = new File(getCacheDir(), "audio.pcm");
         pcmFile.delete();
+        handleShareIntent(getIntent());
+    }
 
-        Intent in = getIntent();
-        if (in != null && Intent.ACTION_SEND.equals(in.getAction())) {
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleShareIntent(intent);
+    }
+
+    private void handleShareIntent(Intent in) {
+        if (in == null) return;
+        List<Uri> uris = new ArrayList<>();
+        if (Intent.ACTION_SEND.equals(in.getAction())) {
             Parcelable p = in.getParcelableExtra(Intent.EXTRA_STREAM);
-            if (p instanceof Uri) startExtract((Uri) p);
+            if (p instanceof Uri) uris.add((Uri) p);
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(in.getAction())) {
+            ArrayList<Parcelable> list = in.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if (list != null) for (Parcelable p : list) if (p instanceof Uri) uris.add((Uri) p);
         }
+        if (!uris.isEmpty()) startBatch(uris, false);
     }
 
     @Override
     protected void onDestroy() {
         stopPlayback();
+        cancelRequested = true;
+        if (converter != null) converter.cancel();
         if (isFinishing() && pcmFile != null && !busy) pcmFile.delete();
         super.onDestroy();
     }
@@ -126,141 +153,128 @@ public class MainActivity extends Activity {
         header.setOrientation(LinearLayout.VERTICAL);
         header.setPadding(dp(4), dp(16), dp(4), dp(12));
         header.addView(text("Video to MP3", 26, TEXT, true));
-        TextView sub = text("Pull the audio out of any video in your gallery", 14, TEXT2, false);
-        header.addView(sub);
+        header.addView(text("Extract MP3s and convert AVI to MP4 — several files at once", 14, TEXT2, false));
         root.addView(header);
+
+        // ---- Progress card (visible while working)
+        progressCard = card();
+        progressTitle = text("", 16, TEXT, true);
+        progressCard.addView(progressTitle);
+        progressFile = text("", 13, TEXT2, false);
+        progressFile.setSingleLine(true);
+        progressFile.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        progressCard.addView(progressFile, lpMatch(dp(4)));
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(1000);
+        progressCard.addView(progress, lpMatch(dp(10)));
+        status = text("", 13, TEXT2, false);
+        progressCard.addView(status, lpMatch(dp(4)));
+        stopBtn = button("Stop", false);
+        stopBtn.setOnClickListener(v -> requestStop());
+        progressCard.addView(stopBtn, lpMatch(dp(12)));
+        progressCard.setVisibility(View.GONE);
+        root.addView(progressCard, lpMatch(dp(8)));
 
         // ---- Extract card
         LinearLayout c1 = card();
-        c1.addView(text("1  ·  Extract audio", 17, TEXT, true));
-        pickBtn = button("Choose video", true);
-        pickBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { pickVideo(); }
-        });
-        c1.addView(pickBtn, lpMatch(dp(12)));
-        sourceName = text("", 13, TEXT2, false);
-        sourceName.setVisibility(View.GONE);
-        c1.addView(sourceName, lpMatch(dp(8)));
+        c1.addView(text("1  ·  Extract MP3", 17, TEXT, true));
+        c1.addView(text("Pick one or many videos. Works with AVI too.", 13, TEXT2, false), lpMatch(dp(2)));
+        LinearLayout pickRow = row();
+        galleryBtn = button("From gallery", true);
+        filesBtn = button("From files", false);
+        galleryBtn.setOnClickListener(v -> pickForMp3(true));
+        filesBtn.setOnClickListener(v -> pickForMp3(false));
+        pickRow.addView(galleryBtn, lpWeight());
+        pickRow.addView(spacer());
+        pickRow.addView(filesBtn, lpWeight());
+        c1.addView(pickRow, lpMatch(dp(12)));
 
-        progress = new ProgressBar(this, null, 0x01010078 /* android.R.attr.progressBarStyleHorizontal */);
-        progress.setMax(1000);
-        progress.setVisibility(View.GONE);
-        c1.addView(progress, lpMatch(dp(10)));
-        status = text("", 13, TEXT2, false);
-        status.setVisibility(View.GONE);
-        c1.addView(status, lpMatch(dp(4)));
-
-        extractRow = new LinearLayout(this);
-        extractRow.setOrientation(LinearLayout.VERTICAL);
-        extractRow.setVisibility(View.GONE);
-        extractResult = text("", 14, OK, true);
-        extractRow.addView(extractResult);
-        LinearLayout r1 = row();
-        playOrig = button("▶  Play", false);
-        shareOrig = button("Share", false);
-        r1.addView(playOrig, lpWeight());
-        r1.addView(spacer());
-        r1.addView(shareOrig, lpWeight());
-        extractRow.addView(r1, lpMatch(dp(8)));
-        playOrig.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { togglePlay(origUri, playOrig); }
-        });
-        shareOrig.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { share(origUri); }
-        });
-        c1.addView(extractRow, lpMatch(dp(12)));
-
-        // MP3 quality
         c1.addView(text("MP3 quality", 13, TEXT2, false), lpMatch(dp(16)));
         LinearLayout br = row();
         for (int i = 0; i < 3; i++) {
             final int kbps = BITRATES[i];
             Button b = button(kbps + " kbps", false);
             b.setTextSize(13);
-            b.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) { setBitrate(kbps); }
-            });
+            b.setOnClickListener(v -> setBitrate(kbps));
             bitrateBtns[i] = b;
             if (i > 0) br.addView(spacer());
             br.addView(b, lpWeight());
         }
         c1.addView(br, lpMatch(dp(6)));
         setBitrate(bitrate);
-        root.addView(c1, lpMatch(dp(8)));
+        root.addView(c1, lpMatch(dp(14)));
 
         // ---- Enhance card
-        enhanceCard = card();
+        LinearLayout c2 = card();
         LinearLayout eh = row();
         eh.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.addView(text("2  ·  Enhance module", 17, TEXT, true));
-        titles.addView(text("Make a cleaned-up second version", 13, TEXT2, false));
+        titles.addView(text("When on, every MP3 also gets an enhanced copy", 13, TEXT2, false));
         eh.addView(titles, lpWeight());
         moduleSwitch = new Switch(this);
         eh.addView(moduleSwitch);
-        enhanceCard.addView(eh);
+        c2.addView(eh);
 
         enhanceBody = new LinearLayout(this);
         enhanceBody.setOrientation(LinearLayout.VERTICAL);
-
         swNoise = toggle("Noise reduction", "Removes steady background hiss, hum and wind");
         sbNoise = slider("Strength");
         swClarity = toggle("Voice clarity", "Cuts rumble and boominess, brightens voices");
         swReverb = toggle("Reverb", "Adds room / hall ambience");
         sbReverb = slider("Amount");
         swNormalize = toggle("Normalize volume", "Makes it as loud as possible without distortion");
-
         enhanceBody.addView(swNoise, lpMatch(dp(14)));
         enhanceBody.addView((View) sbNoise.getTag(), lpMatch(dp(2)));
         enhanceBody.addView(swClarity, lpMatch(dp(14)));
         enhanceBody.addView(swReverb, lpMatch(dp(14)));
         enhanceBody.addView((View) sbReverb.getTag(), lpMatch(dp(2)));
         enhanceBody.addView(swNormalize, lpMatch(dp(14)));
-
-        exportBtn = button("Export enhanced MP3", true);
-        exportBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { startEnhance(); }
-        });
-        enhanceBody.addView(exportBtn, lpMatch(dp(18)));
-        enhanceHint = text("Extract a video first, then export an enhanced version.", 12, TEXT2, false);
+        reexportBtn = button("Re-export last MP3 with these settings", false);
+        reexportBtn.setOnClickListener(v -> startReexport());
+        enhanceBody.addView(reexportBtn, lpMatch(dp(18)));
+        enhanceHint = text("Tweak the settings and re-export the last extracted file without picking it again.", 12, TEXT2, false);
         enhanceBody.addView(enhanceHint, lpMatch(dp(6)));
+        c2.addView(enhanceBody, lpMatch(0));
 
-        enhanceRow = new LinearLayout(this);
-        enhanceRow.setOrientation(LinearLayout.VERTICAL);
-        enhanceRow.setVisibility(View.GONE);
-        enhanceResult = text("", 14, OK, true);
-        enhanceRow.addView(enhanceResult);
-        LinearLayout r2 = row();
-        playEnh = button("▶  Play", false);
-        shareEnh = button("Share", false);
-        r2.addView(playEnh, lpWeight());
-        r2.addView(spacer());
-        r2.addView(shareEnh, lpWeight());
-        enhanceRow.addView(r2, lpMatch(dp(8)));
-        playEnh.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { togglePlay(enhUri, playEnh); }
+        moduleSwitch.setOnCheckedChangeListener((b, on) -> {
+            enhanceBody.setVisibility(on ? View.VISIBLE : View.GONE);
+            prefs.edit().putBoolean("module", on).apply();
         });
-        shareEnh.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { share(enhUri); }
-        });
-        enhanceBody.addView(enhanceRow, lpMatch(dp(12)));
-        enhanceCard.addView(enhanceBody, lpMatch(0));
-
-        moduleSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            public void onCheckedChanged(CompoundButton b, boolean on) {
-                enhanceBody.setVisibility(on ? View.VISIBLE : View.GONE);
-                prefs.edit().putBoolean("module", on).apply();
-            }
-        });
-        CompoundButton.OnCheckedChangeListener sliderVis = new CompoundButton.OnCheckedChangeListener() {
-            public void onCheckedChanged(CompoundButton b, boolean on) { updateSliderVisibility(); }
-        };
+        CompoundButton.OnCheckedChangeListener sliderVis = (b, on) -> updateSliderVisibility();
         swNoise.setOnCheckedChangeListener(sliderVis);
         swReverb.setOnCheckedChangeListener(sliderVis);
-        root.addView(enhanceCard, lpMatch(dp(14)));
+        root.addView(c2, lpMatch(dp(14)));
 
-        TextView foot = text("Files are saved to your phone's Music › Video to MP3 folder.", 12, TEXT2, false);
+        // ---- Convert to MP4 card
+        LinearLayout c3 = card();
+        c3.addView(text("3  ·  Convert to MP4", 17, TEXT, true));
+        c3.addView(text("Turns AVI (and MKV, MOV, 3GP, FLV…) into MP4 that plays everywhere. Pick as many as you like.",
+                13, TEXT2, false), lpMatch(dp(2)));
+        mp4Btn = button("Choose AVI / video files", true);
+        mp4Btn.setOnClickListener(v -> pickForMp4());
+        c3.addView(mp4Btn, lpMatch(dp(12)));
+        root.addView(c3, lpMatch(dp(14)));
+
+        // ---- Results card
+        resultsCard = card();
+        LinearLayout rh = row();
+        rh.setGravity(Gravity.CENTER_VERTICAL);
+        rh.addView(text("Saved files", 17, TEXT, true), lpWeight());
+        Button clear = button("Clear", false);
+        clear.setTextSize(13);
+        clear.setMinHeight(dp(36));
+        clear.setOnClickListener(v -> { stopPlayback(); resultsBox.removeAllViews(); resultsCard.setVisibility(View.GONE); });
+        rh.addView(clear);
+        resultsCard.addView(rh);
+        resultsBox = new LinearLayout(this);
+        resultsBox.setOrientation(LinearLayout.VERTICAL);
+        resultsCard.addView(resultsBox, lpMatch(dp(4)));
+        resultsCard.setVisibility(View.GONE);
+        root.addView(resultsCard, lpMatch(dp(14)));
+
+        TextView foot = text("MP3s go to Music › Video to MP3.  MP4s go to Movies › Video to MP3.", 12, TEXT2, false);
         foot.setGravity(Gravity.CENTER);
         root.addView(foot, lpMatch(dp(18)));
 
@@ -282,7 +296,6 @@ public class MainActivity extends Activity {
         b.setText(label);
         b.setAllCaps(false);
         b.setTextSize(15);
-        b.setTag(Boolean.valueOf(primary));
         styleButton(b, primary, false);
         b.setMinHeight(dp(48));
         return b;
@@ -343,8 +356,7 @@ public class MainActivity extends Activity {
         LinearLayout r = row();
         r.setGravity(Gravity.CENTER_VERTICAL);
         r.setPadding(dp(8), 0, 0, 0);
-        TextView l = text(label, 13, TEXT2, false);
-        r.addView(l, new LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.WRAP_CONTENT));
+        r.addView(text(label, 13, TEXT2, false), new LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.WRAP_CONTENT));
         SeekBar sb = new SeekBar(this);
         sb.setMax(100);
         r.addView(sb, lpWeight());
@@ -374,7 +386,7 @@ public class MainActivity extends Activity {
     }
 
     private void loadFxPrefs() {
-        boolean module = prefs.getBoolean("module", true);
+        boolean module = prefs.getBoolean("module", false);
         moduleSwitch.setChecked(module);
         enhanceBody.setVisibility(module ? View.VISIBLE : View.GONE);
         swNoise.setChecked(prefs.getBoolean("noise", true));
@@ -398,260 +410,255 @@ public class MainActivity extends Activity {
                 .apply();
     }
 
-    private void refreshButtons() {
-        boolean haveAudio = pcmFile != null && pcmFile.exists() && pcmRate > 0;
-        pickBtn.setEnabled(!busy);
-        pickBtn.setAlpha(busy ? 0.5f : 1f);
-        exportBtn.setEnabled(!busy && haveAudio);
-        exportBtn.setAlpha(!busy && haveAudio ? 1f : 0.5f);
-        enhanceHint.setVisibility(haveAudio ? View.GONE : View.VISIBLE);
-        for (Button b : bitrateBtns) b.setEnabled(!busy);
+    private AudioFx.Settings currentFx() {
+        AudioFx.Settings s = new AudioFx.Settings();
+        s.noiseReduction = swNoise.isChecked();
+        s.noiseStrength = sbNoise.getProgress() / 100f;
+        s.clarity = swClarity.isChecked();
+        s.reverb = swReverb.isChecked();
+        s.reverbAmount = sbReverb.getProgress() / 100f;
+        s.normalize = swNormalize.isChecked();
+        return s;
     }
 
-    private void showStatus(String msg, int color) {
-        status.setText(msg);
-        status.setTextColor(color);
-        status.setVisibility(View.VISIBLE);
+    private void refreshButtons() {
+        boolean haveAudio = pcmFile != null && pcmFile.exists() && pcmRate > 0;
+        for (Button b : new Button[]{galleryBtn, filesBtn, mp4Btn}) {
+            b.setEnabled(!busy);
+            b.setAlpha(busy ? 0.5f : 1f);
+        }
+        reexportBtn.setEnabled(!busy && haveAudio);
+        reexportBtn.setAlpha(!busy && haveAudio ? 1f : 0.5f);
+        enhanceHint.setVisibility(haveAudio ? View.GONE : View.VISIBLE);
+        for (Button b : bitrateBtns) b.setEnabled(!busy);
+        progressCard.setVisibility(busy ? View.VISIBLE : View.GONE);
     }
 
     // ------------------------------------------------------------------ picking
 
-    private void pickVideo() {
+    private void pickForMp3(boolean gallery) {
         if (busy) return;
         Intent i;
-        if (Build.VERSION.SDK_INT >= 33) {
+        if (gallery && Build.VERSION.SDK_INT >= 33) {
             i = new Intent(MediaStore.ACTION_PICK_IMAGES);
             i.setType("video/*");
+            i.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, Math.min(MAX_PICK, MediaStore.getPickImagesMaxLimit()));
         } else {
-            i = new Intent(Intent.ACTION_GET_CONTENT);
-            i.setType("video/*");
-            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i = filesIntent();
         }
+        launchPicker(i, REQ_MP3_GALLERY);
+    }
+
+    private void pickForMp4() {
+        if (busy) return;
+        launchPicker(filesIntent(), REQ_MP4);
+    }
+
+    private Intent filesIntent() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"video/*", "application/x-troff-msvideo", "application/octet-stream"});
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        return i;
+    }
+
+    private void launchPicker(Intent i, int req) {
         try {
-            startActivityForResult(i, REQ_PICK);
+            startActivityForResult(i, req);
         } catch (Exception e) {
-            Intent f = new Intent(Intent.ACTION_GET_CONTENT);
-            f.setType("video/*");
-            f.addCategory(Intent.CATEGORY_OPENABLE);
-            startActivityForResult(f, REQ_PICK);
+            startActivityForResult(filesIntent(), req);
         }
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_PICK && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            startExtract(data.getData());
-        }
-    }
-
-    // ------------------------------------------------------------------ worker plumbing
-
-    private void setProgress(final float frac, final String label) {
-        long now = System.currentTimeMillis();
-        if (now - lastUiUpdate < 120 && frac < 1f) return;
-        lastUiUpdate = now;
-        runOnUiThread(new Runnable() {
-            public void run() {
-                progress.setVisibility(View.VISIBLE);
-                progress.setProgress(Math.round(Math.max(0, Math.min(1, frac)) * 1000));
-                showStatus(label + "  " + Math.round(frac * 100) + "%", TEXT2);
+        if (resultCode != RESULT_OK || data == null) return;
+        List<Uri> uris = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
             }
-        });
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (uris.isEmpty()) return;
+        startBatch(uris, requestCode == REQ_MP4);
     }
 
-    private void beginWork() {
+    // ------------------------------------------------------------------ batch engine
+
+    private void startBatch(List<Uri> uris, boolean toMp4) {
+        if (busy) {
+            Toast.makeText(this, "Still working — wait for the current batch to finish", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        jobs.clear();
+        for (Uri u : uris) jobs.add(new Job(u, toMp4, cleanName(queryName(u))));
+        jobIndex = 0;
+        okCount = failCount = 0;
+        cancelRequested = false;
+        batchBitrate = bitrate;
+        batchFx = null;
+        if (!toMp4 && moduleSwitch.isChecked()) {
+            AudioFx.Settings s = currentFx();
+            if (s.anyEnabled()) batchFx = s;
+        }
+        saveFxPrefs();
         busy = true;
-        lastUiUpdate = 0;
         stopPlayback();
         getWindow().addFlags(0x80); // FLAG_KEEP_SCREEN_ON
-        progress.setProgress(0);
-        progress.setVisibility(View.VISIBLE);
         refreshButtons();
+        processNext();
     }
 
-    private void endWork(final String msg, final boolean error) {
-        runOnUiThread(new Runnable() {
-            public void run() {
-                busy = false;
-                getWindow().clearFlags(0x80);
-                progress.setVisibility(View.GONE);
-                if (error) showStatus(msg, ERR); else status.setVisibility(View.GONE);
-                refreshButtons();
-            }
+    private void processNext() {
+        converter = null;
+        if (cancelRequested || jobIndex >= jobs.size()) {
+            finishBatch();
+            return;
+        }
+        final Job job = jobs.get(jobIndex);
+        int n = jobs.size();
+        progressTitle.setText((job.toMp4 ? "Converting to MP4" : "Extracting MP3") + (n > 1 ? "  ·  file " + (jobIndex + 1) + " of " + n : ""));
+        progressFile.setText(job.name);
+        lastUiUpdate = 0;
+        showProgress(0f, "Starting…");
+        if (job.toMp4) runMp4(job); else runMp3(job);
+    }
+
+    private void jobFinished() {
+        runOnUiThread(() -> {
+            jobIndex++;
+            processNext();
         });
     }
 
-    // ------------------------------------------------------------------ extraction
+    private void finishBatch() {
+        busy = false;
+        getWindow().clearFlags(0x80);
+        refreshButtons();
+        String msg;
+        if (cancelRequested) msg = "Stopped. " + okCount + " file(s) saved.";
+        else if (failCount == 0) msg = okCount == 1 ? "Done!" : "Done! " + okCount + " files saved.";
+        else msg = okCount + " saved, " + failCount + " failed — see below.";
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+    }
 
-    private void startExtract(final Uri video) {
-        if (busy) return;
-        beginWork();
-        extractRow.setVisibility(View.GONE);
-        enhanceRow.setVisibility(View.GONE);
-        pcmRate = 0;
-        baseName = cleanName(queryName(video));
-        sourceName.setText("🎬  " + baseName);
-        sourceName.setVisibility(View.VISIBLE);
-        showStatus("Reading video…", TEXT2);
-        final int kbps = bitrate;
-        new Thread(new Runnable() {
-            public void run() {
-                try {
-                    decodeToPcm(video);
-                    final String name = baseName + ".mp3";
-                    final Uri out = saveMp3(name, new Mp3Writer() {
-                        public void write(OutputStream os) throws IOException { encodePcm(os, kbps); }
-                    });
-                    runOnUiThread(new Runnable() {
-                        public void run() {
-                            origUri = out;
-                            extractResult.setText("✓  Saved " + name);
-                            extractRow.setVisibility(View.VISIBLE);
-                        }
-                    });
-                    endWork(null, false);
-                } catch (Throwable t) {
-                    pcmRate = 0;
-                    endWork(errorText(t), true);
+    private void requestStop() {
+        cancelRequested = true;
+        status.setText("Stopping…");
+        if (converter != null) converter.cancel();
+    }
+
+    /** Thread-safe progress update; also aborts work if the user pressed Stop. */
+    private void showProgress(final float fileFrac, final String label) {
+        if (cancelRequested) throw new Converter.Cancelled();
+        long now = System.currentTimeMillis();
+        if (now - lastUiUpdate < 120 && fileFrac < 1f) return;
+        lastUiUpdate = now;
+        final float overall = (jobIndex + Math.max(0, Math.min(1, fileFrac))) / Math.max(1, jobs.size());
+        runOnUiThread(() -> {
+            progress.setProgress(Math.round(overall * 1000));
+            status.setText(label + "  " + Math.round(Math.max(0, Math.min(1, fileFrac)) * 100) + "%");
+        });
+    }
+
+    // ------------------------------------------------------------------ MP3 jobs
+
+    private void runMp3(final Job job) {
+        final int kbps = batchBitrate;
+        final AudioFx.Settings fx = batchFx;
+        new Thread(() -> {
+            try {
+                float[] stage = extractToPcm(job.uri);       // returns {start, span} of remaining progress
+                final float base = stage[0], span = stage[1];
+                final float encSpan = fx != null ? span * 0.4f : span;
+                String name = job.name + ".mp3";
+                Uri out = saveToStore(audioCollection(), AUDIO_FOLDER, "audio/mpeg", name,
+                        os -> encodePcm(os, kbps, base, encSpan));
+                lastName = job.name;
+                addResult(name, out, false, null);
+                if (fx != null) {
+                    String ename = job.name + " (enhanced).mp3";
+                    final int rate = pcmRate, ch = pcmChannels;
+                    Uri eout = saveToStore(audioCollection(), AUDIO_FOLDER, "audio/mpeg", ename,
+                            os -> AudioFx.process(pcmFile, rate, ch, fx, getCacheDir(), os, effectiveBitrate(kbps, rate), 5,
+                                    (f, label) -> showProgress(base + encSpan + (span - encSpan) * f, label)));
+                    addResult(ename, eout, false, fx.describe());
                 }
+                okCount++;
+            } catch (Converter.Cancelled c) {
+                // user stopped
+            } catch (Throwable t) {
+                failCount++;
+                addError(job.name, errorText(t));
             }
+            jobFinished();
         }).start();
     }
 
-    private void decodeToPcm(Uri video) throws IOException {
+    /**
+     * Decodes the video's audio to pcmFile. Uses Android's own extractor where it can, and
+     * falls back to Media3 (which reads AVI and more) when the phone can't open the file.
+     * Returns {progressBase, progressSpan} for the remaining stages.
+     */
+    private float[] extractToPcm(Uri uri) throws Exception {
+        pcmRate = 0;
         MediaExtractor ex = new MediaExtractor();
-        MediaCodec dec = null;
-        OutputStream os = null;
+        boolean opened = false;
         try {
-            ex.setDataSource(this, video, null);
-            int track = -1;
-            MediaFormat fmt = null;
-            for (int i = 0; i < ex.getTrackCount(); i++) {
-                MediaFormat f = ex.getTrackFormat(i);
-                String mime = f.getString(MediaFormat.KEY_MIME);
-                if (mime != null && mime.startsWith("audio/")) { track = i; fmt = f; break; }
-            }
-            if (track < 0) throw new UserException("This video has no audio track.");
-            ex.selectTrack(track);
-            String mime = fmt.getString(MediaFormat.KEY_MIME);
-            long durUs = fmt.containsKey(MediaFormat.KEY_DURATION) ? fmt.getLong(MediaFormat.KEY_DURATION) : 0;
-            int srcCh = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
-            int rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
-            int encoding = 2; // ENCODING_PCM_16BIT
-
-            dec = MediaCodec.createDecoderByType(mime);
-            dec.configure(fmt, null, null, 0);
-            dec.start();
-
-            os = new BufferedOutputStream(new FileOutputStream(pcmFile), 1 << 16);
-            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-            boolean inDone = false;
-            boolean wroteAny = false;
-            int outCh = Math.min(srcCh, 2);
-            short[] sbuf = new short[0];
-            float[] fbuf = new float[0];
-            byte[] bytes = new byte[0];
-            long idleLoops = 0;
-
-            while (true) {
-                if (!inDone) {
-                    int ii = dec.dequeueInputBuffer(10000);
-                    if (ii >= 0) {
-                        ByteBuffer ib = dec.getInputBuffer(ii);
-                        int size = ib == null ? -1 : ex.readSampleData(ib, 0);
-                        if (size < 0) {
-                            dec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                            inDone = true;
-                        } else {
-                            dec.queueInputBuffer(ii, 0, size, ex.getSampleTime(), 0);
-                            ex.advance();
-                        }
-                    }
-                }
-                int oi = dec.dequeueOutputBuffer(info, 10000);
-                if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    MediaFormat of = dec.getOutputFormat();
-                    int newRate = of.containsKey(MediaFormat.KEY_SAMPLE_RATE) ? of.getInteger(MediaFormat.KEY_SAMPLE_RATE) : rate;
-                    int newCh = of.containsKey(MediaFormat.KEY_CHANNEL_COUNT) ? of.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : srcCh;
-                    if (of.containsKey(MediaFormat.KEY_PCM_ENCODING)) encoding = of.getInteger(MediaFormat.KEY_PCM_ENCODING);
-                    if (wroteAny && (newRate != rate || Math.min(newCh, 2) != outCh))
-                        throw new UserException("The audio format changes mid-video, which isn't supported.");
-                    rate = newRate; srcCh = newCh; outCh = Math.min(srcCh, 2);
-                } else if (oi >= 0) {
-                    idleLoops = 0;
-                    ByteBuffer ob = dec.getOutputBuffer(oi);
-                    if (ob != null && info.size > 0) {
-                        ob.position(info.offset);
-                        ob.limit(info.offset + info.size);
-                        ByteBuffer bb = ob.slice().order(ByteOrder.nativeOrder());
-                        int samples;
-                        if (encoding == 4) { // float
-                            FloatBuffer fb = bb.asFloatBuffer();
-                            samples = fb.remaining();
-                            if (fbuf.length < samples) fbuf = new float[samples];
-                            fb.get(fbuf, 0, samples);
-                            if (sbuf.length < samples) sbuf = new short[samples];
-                            for (int i = 0; i < samples; i++) {
-                                float v = fbuf[i];
-                                if (v > 1f) v = 1f; else if (v < -1f) v = -1f;
-                                sbuf[i] = (short) (v * 32767f);
-                            }
-                        } else if (encoding == 3) { // 8-bit unsigned
-                            samples = bb.remaining();
-                            if (sbuf.length < samples) sbuf = new short[samples];
-                            for (int i = 0; i < samples; i++) sbuf[i] = (short) (((bb.get(i) & 0xff) - 128) << 8);
-                        } else {
-                            ShortBuffer sb = bb.asShortBuffer();
-                            samples = sb.remaining();
-                            if (sbuf.length < samples) sbuf = new short[samples];
-                            sb.get(sbuf, 0, samples);
-                        }
-                        int frames = samples / srcCh;
-                        int outBytes = frames * outCh * 2;
-                        if (bytes.length < outBytes) bytes = new byte[outBytes];
-                        int b = 0;
-                        for (int f = 0; f < frames; f++) {
-                            int base = f * srcCh;
-                            if (outCh == 1) {
-                                short v = sbuf[base];
-                                bytes[b++] = (byte) v; bytes[b++] = (byte) (v >> 8);
-                            } else {
-                                int l, r;
-                                if (srcCh >= 6) { // 5.1 downmix: FL FR FC LFE BL BR
-                                    float c = sbuf[base + 2] * 0.7071f;
-                                    l = Math.round((sbuf[base] + c + sbuf[base + 4] * 0.7071f) / 2.4142f);
-                                    r = Math.round((sbuf[base + 1] + c + sbuf[base + 5] * 0.7071f) / 2.4142f);
-                                } else {
-                                    l = sbuf[base]; r = sbuf[base + 1];
-                                }
-                                bytes[b++] = (byte) l; bytes[b++] = (byte) (l >> 8);
-                                bytes[b++] = (byte) r; bytes[b++] = (byte) (r >> 8);
-                            }
-                        }
-                        os.write(bytes, 0, b);
-                        wroteAny = true;
-                        if (durUs > 0) setProgress(0.5f * Math.min(1f, info.presentationTimeUs / (float) durUs), "Extracting audio…");
-                    }
-                    dec.releaseOutputBuffer(oi, false);
-                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
-                } else if (inDone && ++idleLoops > 500) {
-                    break; // decoder stalled after EOS (~5 s); keep what we have
-                }
-            }
-            os.close();
-            os = null;
-            if (!wroteAny || pcmFile.length() == 0) throw new UserException("Couldn't decode any audio from this video.");
-            pcmRate = rate;
-            pcmChannels = outCh;
-        } finally {
-            if (os != null) try { os.close(); } catch (IOException ignored) { }
-            if (dec != null) {
-                try { dec.stop(); } catch (Throwable ignored) { }
-                try { dec.release(); } catch (Throwable ignored) { }
-            }
+            ex.setDataSource(this, uri, null);
+            opened = true;
+        } catch (Exception e) {
             ex.release();
         }
+        float base = 0f;
+        if (!opened) {
+            // e.g. AVI: let Media3 pull the audio out into a temporary MP4 first
+            File tmp = new File(getCacheDir(), "audio_tmp.mp4");
+            convertBlocking(uri, tmp, true, 0f, 0.35f, "Reading audio…");
+            ex = new MediaExtractor();
+            ex.setDataSource(tmp.getAbsolutePath());
+            base = 0.35f;
+        }
+        try {
+            int track = AudioDecoder.selectAudioTrack(ex);
+            if (track < 0) throw new AudioDecoder.UserException("This video has no audio track.");
+            final float b0 = base, decSpan = (1f - base) * 0.45f;
+            AudioDecoder.Result r = AudioDecoder.decode(ex, track, pcmFile, f -> showProgress(b0 + decSpan * f, "Extracting audio…"));
+            pcmRate = r.sampleRate;
+            pcmChannels = r.channels;
+            return new float[]{b0 + decSpan, 1f - b0 - decSpan};
+        } finally {
+            ex.release();
+            new File(getCacheDir(), "audio_tmp.mp4").delete();
+        }
+    }
+
+    /** Runs a Media3 conversion from a worker thread and waits for it. */
+    private void convertBlocking(final Uri in, final File out, final boolean audioOnly,
+                                 final float base, final float span, final String label) throws Exception {
+        final CountDownLatch latch = new CountDownLatch(1);
+        final Throwable[] err = new Throwable[1];
+        runOnUiThread(() -> {
+            if (cancelRequested) { err[0] = new Converter.Cancelled(); latch.countDown(); return; }
+            converter = new Converter();
+            converter.start(this, in, out, audioOnly, new Converter.Callback() {
+                public void onProgress(float f) {
+                    try { showProgress(base + span * f, label); } catch (Converter.Cancelled ignored) { }
+                }
+                public void onDone(Throwable e) { err[0] = e; latch.countDown(); }
+            });
+        });
+        latch.await();
+        converter = null;
+        if (err[0] instanceof Converter.Cancelled) throw (Converter.Cancelled) err[0];
+        if (err[0] instanceof Exception) throw (Exception) err[0];
+        if (err[0] != null) throw new IOException(err[0]);
     }
 
     private int effectiveBitrate(int kbps, int rate) {
@@ -660,7 +667,7 @@ public class MainActivity extends Activity {
         return kbps;
     }
 
-    private void encodePcm(OutputStream os, int kbps) throws IOException {
+    private void encodePcm(OutputStream os, int kbps, float base, float span) throws IOException {
         final int ch = pcmChannels;
         Mp3Encoder enc = new Mp3Encoder(pcmRate, ch, effectiveBitrate(kbps, pcmRate), 5);
         InputStream in = new BufferedInputStream(new FileInputStream(pcmFile), 1 << 16);
@@ -677,7 +684,7 @@ public class MainActivity extends Activity {
                 for (int i = 0; i < frames * ch; i++) pcm[i] = (short) ((raw[2 * i] & 0xff) | (raw[2 * i + 1] << 8));
                 os.write(mp3, 0, enc.encode(pcm, frames, mp3));
                 done += got;
-                setProgress(0.5f + 0.5f * done / (float) total, "Converting to MP3…");
+                showProgress(base + span * done / (float) total, "Converting to MP3…");
                 if (got < raw.length) break;
             }
             os.write(mp3, 0, enc.flush(mp3));
@@ -687,73 +694,127 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ------------------------------------------------------------------ enhance
+    // ------------------------------------------------------------------ re-export enhanced
 
-    private void startEnhance() {
-        if (busy || pcmRate == 0) return;
-        final AudioFx.Settings s = new AudioFx.Settings();
-        s.noiseReduction = swNoise.isChecked();
-        s.noiseStrength = sbNoise.getProgress() / 100f;
-        s.clarity = swClarity.isChecked();
-        s.reverb = swReverb.isChecked();
-        s.reverbAmount = sbReverb.getProgress() / 100f;
-        s.normalize = swNormalize.isChecked();
+    private void startReexport() {
+        if (busy || pcmRate == 0 || lastName == null) return;
+        final AudioFx.Settings s = currentFx();
         if (!s.anyEnabled()) {
             Toast.makeText(this, "Turn on at least one effect first", Toast.LENGTH_SHORT).show();
             return;
         }
         saveFxPrefs();
-        beginWork();
-        enhanceRow.setVisibility(View.GONE);
-        showStatus("Preparing…", TEXT2);
-        final int kbps = bitrate;
-        final int rate = pcmRate, ch = pcmChannels;
-        new Thread(new Runnable() {
-            public void run() {
-                try {
-                    final String name = baseName + " (enhanced).mp3";
-                    final Uri out = saveMp3(name, new Mp3Writer() {
-                        public void write(OutputStream os) throws IOException {
-                            AudioFx.process(pcmFile, rate, ch, s, getCacheDir(), os, effectiveBitrate(kbps, rate), 5,
-                                    new AudioFx.Progress() {
-                                        public void update(float f, String label) { setProgress(f, label); }
-                                    });
-                        }
-                    });
-                    runOnUiThread(new Runnable() {
-                        public void run() {
-                            enhUri = out;
-                            enhanceResult.setText("✓  Saved " + name + "\n" + s.describe());
-                            enhanceRow.setVisibility(View.VISIBLE);
-                        }
-                    });
-                    endWork(null, false);
-                } catch (Throwable t) {
-                    endWork(errorText(t), true);
-                }
+        jobs.clear();
+        jobs.add(new Job(null, false, lastName));
+        jobIndex = 0;
+        okCount = failCount = 0;
+        cancelRequested = false;
+        busy = true;
+        stopPlayback();
+        getWindow().addFlags(0x80);
+        refreshButtons();
+        progressTitle.setText("Enhancing");
+        progressFile.setText(lastName);
+        final int kbps = bitrate, rate = pcmRate, ch = pcmChannels;
+        final String name = lastName + " (enhanced).mp3";
+        new Thread(() -> {
+            try {
+                Uri out = saveToStore(audioCollection(), AUDIO_FOLDER, "audio/mpeg", name,
+                        os -> AudioFx.process(pcmFile, rate, ch, s, getCacheDir(), os, effectiveBitrate(kbps, rate), 5,
+                                (f, label) -> showProgress(f, label)));
+                addResult(name, out, false, s.describe());
+                okCount++;
+            } catch (Converter.Cancelled c) {
+                // stopped
+            } catch (Throwable t) {
+                failCount++;
+                addError(lastName, errorText(t));
             }
+            jobFinished();
         }).start();
     }
 
-    // ------------------------------------------------------------------ saving / sharing / playback
+    // ------------------------------------------------------------------ MP4 jobs
 
-    interface Mp3Writer { void write(OutputStream os) throws IOException; }
+    private void runMp4(final Job job) {
+        final File tmp = new File(getCacheDir(), "convert.mp4");
+        converter = new Converter();
+        converter.start(this, job.uri, tmp, false, new Converter.Callback() {
+            public void onProgress(float f) {
+                try { showProgress(f * 0.95f, "Converting…"); } catch (Converter.Cancelled ignored) { }
+            }
 
-    private Uri saveMp3(String displayName, Mp3Writer writer) throws IOException {
+            public void onDone(Throwable e) {
+                converter = null;
+                if (e instanceof Converter.Cancelled) {
+                    tmp.delete();
+                    jobFinished();
+                    return;
+                }
+                if (e != null) {
+                    tmp.delete();
+                    failCount++;
+                    addError(job.name, errorText(e));
+                    jobFinished();
+                    return;
+                }
+                new Thread(() -> {
+                    try {
+                        final String name = job.name + ".mp4";
+                        final long total = Math.max(1, tmp.length());
+                        Uri out = saveToStore(videoCollection(), VIDEO_FOLDER, "video/mp4", name, os -> {
+                            InputStream in = new FileInputStream(tmp);
+                            try {
+                                byte[] buf = new byte[1 << 16];
+                                long done = 0;
+                                int r;
+                                while ((r = in.read(buf)) > 0) {
+                                    os.write(buf, 0, r);
+                                    done += r;
+                                    showProgress(0.95f + 0.05f * done / total, "Saving…");
+                                }
+                            } finally {
+                                in.close();
+                            }
+                        });
+                        addResult(name, out, true, null);
+                        okCount++;
+                    } catch (Converter.Cancelled c) {
+                        // stopped
+                    } catch (Throwable t) {
+                        failCount++;
+                        addError(job.name, errorText(t));
+                    } finally {
+                        tmp.delete();
+                    }
+                    jobFinished();
+                }).start();
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------ saving / results / playback
+
+    interface Writer { void write(OutputStream os) throws IOException; }
+
+    private Uri audioCollection() { return MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY); }
+
+    private Uri videoCollection() { return MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY); }
+
+    private Uri saveToStore(Uri collection, String folder, String mime, String displayName, Writer writer) throws IOException {
         ContentResolver cr = getContentResolver();
         ContentValues v = new ContentValues();
         v.put(MediaStore.MediaColumns.DISPLAY_NAME, displayName);
-        v.put(MediaStore.MediaColumns.TITLE, displayName.substring(0, displayName.length() - 4));
-        v.put(MediaStore.MediaColumns.MIME_TYPE, "audio/mpeg");
-        v.put(MediaStore.MediaColumns.RELATIVE_PATH, FOLDER);
-        v.put(MediaStore.MediaColumns.IS_PENDING, Integer.valueOf(1));
-        Uri collection = MediaStore.Audio.Media.getContentUri("external_primary");
+        v.put(MediaStore.MediaColumns.TITLE, displayName.substring(0, displayName.lastIndexOf('.')));
+        v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+        v.put(MediaStore.MediaColumns.RELATIVE_PATH, folder);
+        v.put(MediaStore.MediaColumns.IS_PENDING, 1);
         Uri uri = cr.insert(collection, v);
-        if (uri == null) throw new IOException("Couldn't create the MP3 file in your Music folder.");
+        if (uri == null) throw new IOException("Couldn't create the output file.");
         boolean ok = false;
         try {
             OutputStream os = cr.openOutputStream(uri);
-            if (os == null) throw new IOException("Couldn't open the MP3 file for writing.");
+            if (os == null) throw new IOException("Couldn't open the output file for writing.");
             OutputStream bos = new BufferedOutputStream(os, 1 << 16);
             try {
                 writer.write(bos);
@@ -761,7 +822,7 @@ public class MainActivity extends Activity {
                 bos.close();
             }
             ContentValues done = new ContentValues();
-            done.put(MediaStore.MediaColumns.IS_PENDING, Integer.valueOf(0));
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
             cr.update(uri, done, null, null);
             ok = true;
             return uri;
@@ -770,26 +831,74 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void share(Uri uri) {
-        if (uri == null) return;
+    private void addResult(final String name, final Uri uri, final boolean video, final String note) {
+        runOnUiThread(() -> {
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setPadding(0, dp(12), 0, dp(4));
+            TextView t = text((video ? "🎬  " : "🎵  ") + name, 14, OK, true);
+            t.setMaxLines(2);
+            t.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            item.addView(t);
+            if (note != null) item.addView(text(note, 12, TEXT2, false));
+            LinearLayout r = row();
+            final Button play = button(video ? "Open" : "▶  Play", false);
+            play.setTextSize(14);
+            play.setMinHeight(dp(40));
+            Button share = button("Share", false);
+            share.setTextSize(14);
+            share.setMinHeight(dp(40));
+            play.setOnClickListener(v -> { if (video) openVideo(uri); else togglePlay(uri, play); });
+            share.setOnClickListener(v -> share(uri, video ? "video/mp4" : "audio/mpeg"));
+            r.addView(play, lpWeight());
+            r.addView(spacer());
+            r.addView(share, lpWeight());
+            item.addView(r, lpMatch(dp(6)));
+            resultsBox.addView(item, 0);
+            resultsCard.setVisibility(View.VISIBLE);
+            refreshButtons();
+        });
+    }
+
+    private void addError(final String name, final String msg) {
+        runOnUiThread(() -> {
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setPadding(0, dp(12), 0, dp(4));
+            item.addView(text("✗  " + name, 14, ERR, true));
+            item.addView(text(msg, 12, TEXT2, false));
+            resultsBox.addView(item, 0);
+            resultsCard.setVisibility(View.VISIBLE);
+        });
+    }
+
+    private void share(Uri uri, String mime) {
         Intent i = new Intent(Intent.ACTION_SEND);
-        i.setType("audio/mpeg");
+        i.setType(mime);
         i.putExtra(Intent.EXTRA_STREAM, uri);
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        startActivity(Intent.createChooser(i, "Share MP3"));
+        startActivity(Intent.createChooser(i, "Share"));
+    }
+
+    private void openVideo(Uri uri) {
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(uri, "video/mp4");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "No video player found", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void togglePlay(Uri uri, final Button btn) {
-        if (uri == null) return;
         boolean wasThis = playingBtn == btn;
         stopPlayback();
         if (wasThis) return;
         try {
             player = new MediaPlayer();
             player.setDataSource(this, uri);
-            player.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-                public void onCompletion(MediaPlayer mp) { stopPlayback(); }
-            });
+            player.setOnCompletionListener(mp -> stopPlayback());
             player.prepare();
             player.start();
             playingBtn = btn;
@@ -814,12 +923,8 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------------ helpers
 
-    static class UserException extends IOException {
-        UserException(String m) { super(m); }
-    }
-
     private String errorText(Throwable t) {
-        if (t instanceof UserException) return t.getMessage();
+        if (t instanceof AudioDecoder.UserException) return t.getMessage();
         if (t instanceof OutOfMemoryError) return "Ran out of memory — try a shorter video.";
         String m = t.getMessage();
         return "Something went wrong: " + (m != null ? m : t.getClass().getSimpleName());
@@ -839,15 +944,17 @@ public class MainActivity extends Activity {
             if (c != null) c.close();
         }
         if (name == null) name = uri.getLastPathSegment();
-        if (name == null) name = "audio";
+        if (name == null) name = "video";
         return name;
     }
 
     private static String cleanName(String n) {
+        int slash = n.lastIndexOf('/');
+        if (slash >= 0) n = n.substring(slash + 1);
         int dot = n.lastIndexOf('.');
         if (dot > 0) n = n.substring(0, dot);
         n = n.replaceAll("[\\\\/:*?\"<>|\\n\\r]", "_").trim();
-        if (n.isEmpty()) n = "audio";
+        if (n.isEmpty()) n = "video";
         if (n.length() > 80) n = n.substring(0, 80);
         return n;
     }

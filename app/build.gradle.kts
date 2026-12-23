@@ -4,14 +4,14 @@ plugins {
 
 android {
     namespace = "com.justin.vid2mp3"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.justin.vid2mp3"
         minSdk = 29          // Android 10+
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     buildTypes {
@@ -28,5 +28,15 @@ android {
         targetCompatibility = JavaVersion.VERSION_1_8
     }
 
-    lint { abortOnError = false }
+    lint {
+        abortOnError = false
+        checkReleaseBuilds = false
+    }
+}
+
+dependencies {
+    // Google's official media library: reads AVI/MKV/MOV/etc. and converts to MP4
+    val media3 = "1.8.0"
+    implementation("androidx.media3:media3-transformer:$media3")
+    implementation("androidx.media3:media3-common:$media3")
 }
